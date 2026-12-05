@@ -29,11 +29,16 @@ def parse_value(value):
         value = value.replace(".", "").replace(",", ".")
 
     try:
-        return Decimal(value)
+        amount = Decimal(value)
     except InvalidOperation as error:
         raise ValueError(
             f"Invalid monetary value: {value!r}"
         ) from error
+
+    if not amount.is_finite():
+        raise ValueError(f"Invalid monetary value: {value!r}")
+
+    return amount
 
 
 def find_column(columns, aliases):
@@ -68,7 +73,7 @@ def analyze_csv(file_path):
 
         agency_column = find_column(
             columns,
-            ["orgao", "nome_orgao", "orgao_entidade"],
+            ["orgao", "nome_orgao", "orgao_entidade", "nome_do_orgao"],
         )
         modality_column = find_column(
             columns,
