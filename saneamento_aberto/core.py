@@ -19,26 +19,32 @@ def normalize_text(value):
 
 
 def parse_value(value):
-    """Convert Brazilian monetary values to finite Decimal."""
+    """Parse money with up to two decimal places, without guessing formats."""
     value = (value or "").strip()
-    value = value.replace("R$", "").replace(" ", "")
-
     if not value:
         raise ValueError("Empty monetary value.")
 
-    if "," in value:
+    # Allow a single currency prefix and an optional sign.
+    if value.startswith("R$"):
+        value = value[2:].lstrip()
+    elif value.startswith(("-R$", "+R$")):
+        value = value[0] + value[3:].lstrip()
+
+    brazilian = r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+),[0-9]{1,2}"
+    decimal = r"[+-]?[0-9]+(?:\.[0-9]{1,2})?"
+
+    if re.fullmatch(brazilian, value):
         value = value.replace(".", "").replace(",", ".")
+    elif not re.fullmatch(decimal, value):
+        raise ValueError(f"Invalid monetary value: {value!r}")
 
     try:
         amount = Decimal(value)
     except InvalidOperation as error:
-        raise ValueError(
-            f"Invalid monetary value: {value!r}"
-        ) from error
+        raise ValueError(f"Invalid monetary value: {value!r}") from error
 
     if not amount.is_finite():
         raise ValueError(f"Non-finite monetary value: {value!r}")
-
     return amount
 
 
@@ -60,7 +66,26 @@ def finite_float(value):
     if not math.isfinite(result):
         raise ValueError("Monetary value out of range.")
 
+    if Decimal(str(result)) != value:
+        raise ValueError("Monetary value loses precision in JSON conversion.")
+
     return result
+
+
+def to_cents(amount):
+    """Convert a Decimal amount to integer cents without context rounding."""
+    numerator, denominator = amount.as_integer_ratio()
+    cents, remainder = divmod(numerator * 100, denominator)
+    if remainder:
+        raise ValueError("Monetary value has more than two decimal places.")
+    return cents
+
+
+def cents_to_float(cents):
+    """Preserve the exact decimal total when producing a JSON number."""
+    whole, fraction = divmod(abs(cents), 100)
+    sign = "-" if cents < 0 else ""
+    return finite_float(Decimal(f"{sign}{whole}.{fraction:02d}"))
 
 
 def analyze_csv(file_path):
@@ -117,8 +142,8 @@ def analyze_csv(file_path):
             if not value_column:
                 raise ValueError("Required column not found: valor.")
 
-            total = Decimal("0")
-            by_agency = defaultdict(Decimal)
+            total = 0
+            by_agency = defaultdict(int)
             by_modality = defaultdict(int)
             records_analyzed = 0
 
@@ -139,11 +164,12 @@ def analyze_csv(file_path):
                 try:
                     amount = parse_value(row[value_column])
                     finite_float(amount)
+                    cents = to_cents(amount)
                     agency = row.get(agency_column) or "N\u00e3o informado"
                     modality = row.get(modality_column) or "N\u00e3o informada"
 
-                    total += amount
-                    by_agency[agency] += amount
+                    total += cents
+                    by_agency[agency] += cents
                     by_modality[modality] += 1
                     records_analyzed += 1
                 except (ValueError, DecimalException) as error:
@@ -158,9 +184,9 @@ def analyze_csv(file_path):
 
     return {
         "records_analyzed": records_analyzed,
-        "total_value": finite_float(total),
+        "total_value": cents_to_float(total),
         "by_agency": {
-            key: finite_float(value)
+            key: cents_to_float(value)
             for key, value in sorted(by_agency.items())
         },
         "by_modality": dict(sorted(by_modality.items())),
