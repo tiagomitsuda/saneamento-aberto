@@ -1,3 +1,4 @@
+import codecs
 import csv
 import json
 import math
@@ -88,24 +89,43 @@ def cents_to_float(cents):
     return finite_float(Decimal(f"{sign}{whole}.{fraction:02d}"))
 
 
-def analyze_csv(file_path):
-    """Read and validate a procurement CSV, then summarize it."""
-    with open(file_path, "r", encoding="utf-8-sig", newline="") as file:
-        sample = file.read(2048)
-        file.seek(0)
+def analyze_csv(file_path, *, encoding="utf-8-sig", delimiter=None):
+    """Read and validate a procurement CSV, then summarize it.
 
-        try:
-            dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
-        except csv.Error:
+    Encoding defaults to UTF-8 with optional BOM. Set encoding explicitly
+    for legacy files. Delimiters are detected unless explicitly supplied.
+    """
+    if not isinstance(encoding, str) or not encoding:
+        raise ValueError("Encoding must be a non-empty string.")
+    try:
+        codecs.lookup(encoding)
+    except LookupError as error:
+        raise ValueError(f"Unknown encoding: {encoding!r}") from error
+
+    if delimiter is not None and (
+        not isinstance(delimiter, str)
+        or len(delimiter) != 1
+        or delimiter in ('\r', '\n', '\x00', '"')
+    ):
+        raise ValueError("Delimiter must be one valid character.")
+
+    with open(file_path, "r", encoding=encoding, newline="") as file:
+        if delimiter is None:
+            sample = file.read(2048)
+            file.seek(0)
             try:
-                dialect = csv.Sniffer().sniff(
-                    sample.splitlines()[0] if sample else "",
-                    delimiters=";,\t",
-                )
+                dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
             except csv.Error:
-                dialect = csv.excel
-
-        reader = csv.reader(file, dialect=dialect, strict=True)
+                try:
+                    dialect = csv.Sniffer().sniff(
+                        sample.splitlines()[0] if sample else "",
+                        delimiters=";,\t",
+                    )
+                except csv.Error:
+                    dialect = csv.excel
+            reader = csv.reader(file, dialect=dialect, strict=True)
+        else:
+            reader = csv.reader(file, delimiter=delimiter, strict=True)
 
         try:
             headers = next(reader, None)
