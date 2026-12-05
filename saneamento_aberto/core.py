@@ -1,6 +1,6 @@
-
 import csv
 import json
+import re
 import unicodedata
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
@@ -9,24 +9,39 @@ from decimal import Decimal, InvalidOperation
 def normalize_text(value):
     """Normalize text for consistent column matching."""
     value = unicodedata.normalize("NFKD", value or "")
-    value = "".join(c for c in value if not unicodedata.combining(c))
-    return value.strip().lower().replace(" ", "_")
+    value = "".join(
+        char for char in value
+        if not unicodedata.combining(char)
+    )
+    value = value.strip().lower()
+    return re.sub(r"[^a-z0-9]+", "_", value).strip("_")
 
 
 def parse_value(value):
-    """Convert Brazilian or international numeric values to Decimal."""
-    value = (value or "").strip().replace("R$", "").replace(" ", "")
+    """Convert Brazilian monetary values to Decimal."""
+    value = (value or "").strip()
+    value = value.replace("R$", "").replace(" ", "")
 
     if not value:
-        return Decimal("0")
+        raise ValueError("Empty monetary value.")
 
     if "," in value:
         value = value.replace(".", "").replace(",", ".")
 
     try:
         return Decimal(value)
-    except InvalidOperation:
-        return Decimal("0")
+    except InvalidOperation as error:
+        raise ValueError(
+            f"Invalid monetary value: {value!r}"
+        ) from error
+
+
+def find_column(columns, aliases):
+    """Find the first matching column from a list of aliases."""
+    for alias in aliases:
+        if alias in columns:
+            return alias
+    return None
 
 
 def analyze_csv(file_path):
@@ -45,30 +60,74 @@ def analyze_csv(file_path):
         if not reader.fieldnames:
             raise ValueError("CSV file has no header.")
 
-        rows = []
-        for original in reader:
+        columns = {
+            normalize_text(name)
+            for name in reader.fieldnames
+            if name
+        }
+
+        agency_column = find_column(
+            columns,
+            ["orgao", "nome_orgao", "orgao_entidade"],
+        )
+        modality_column = find_column(
+            columns,
+            ["modalidade", "modalidade_licitacao", "tipo_licitacao"],
+        )
+        value_column = find_column(
+            columns,
+            [
+                "valor",
+                "valor_estimado",
+                "valor_total",
+                "valor_contratado",
+                "valor_homologado",
+            ],
+        )
+
+        if not value_column:
+            raise ValueError(
+                "Required column not found: valor."
+            )
+
+        total = Decimal("0")
+        by_agency = defaultdict(Decimal)
+        by_modality = defaultdict(int)
+        records_analyzed = 0
+
+        for line_number, original in enumerate(reader, start=2):
             row = {
                 normalize_text(key): (value or "").strip()
                 for key, value in original.items()
                 if key is not None
             }
-            rows.append(row)
 
-    total = Decimal("0")
-    by_agency = defaultdict(Decimal)
-    by_modality = defaultdict(int)
+            try:
+                amount = parse_value(row.get(value_column, ""))
+            except ValueError as error:
+                raise ValueError(
+                    f"Line {line_number}: {error}"
+                ) from error
 
-    for row in rows:
-        agency = row.get("orgao", "Não informado")
-        modality = row.get("modalidade", "Não informada")
-        amount = parse_value(row.get("valor", "0"))
+            agency = (
+                row.get(agency_column, "Não informado")
+                if agency_column
+                else "Não informado"
+            ) or "Não informado"
 
-        total += amount
-        by_agency[agency] += amount
-        by_modality[modality] += 1
+            modality = (
+                row.get(modality_column, "Não informada")
+                if modality_column
+                else "Não informada"
+            ) or "Não informada"
+
+            total += amount
+            by_agency[agency] += amount
+            by_modality[modality] += 1
+            records_analyzed += 1
 
     return {
-        "records_analyzed": len(rows),
+        "records_analyzed": records_analyzed,
         "total_value": float(total),
         "by_agency": {
             key: float(value)
