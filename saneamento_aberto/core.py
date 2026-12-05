@@ -1,9 +1,10 @@
 import csv
 import json
+import math
 import re
 import unicodedata
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 
 
 def normalize_text(value):
@@ -18,7 +19,7 @@ def normalize_text(value):
 
 
 def parse_value(value):
-    """Convert Brazilian monetary values to Decimal."""
+    """Convert Brazilian monetary values to finite Decimal."""
     value = (value or "").strip()
     value = value.replace("R$", "").replace(" ", "")
 
@@ -36,7 +37,7 @@ def parse_value(value):
         ) from error
 
     if not amount.is_finite():
-        raise ValueError(f"Invalid monetary value: {value!r}")
+        raise ValueError(f"Non-finite monetary value: {value!r}")
 
     return amount
 
@@ -49,8 +50,21 @@ def find_column(columns, aliases):
     return None
 
 
+def finite_float(value):
+    """Reject amounts outside the finite JSON number range."""
+    try:
+        result = float(value)
+    except (OverflowError, ValueError) as error:
+        raise ValueError("Monetary value out of range.") from error
+
+    if not math.isfinite(result):
+        raise ValueError("Monetary value out of range.")
+
+    return result
+
+
 def analyze_csv(file_path):
-    """Read a public procurement CSV and generate a summary."""
+    """Read and validate a procurement CSV, then summarize it."""
     with open(file_path, "r", encoding="utf-8-sig", newline="") as file:
         sample = file.read(2048)
         file.seek(0)
@@ -58,84 +72,95 @@ def analyze_csv(file_path):
         try:
             dialect = csv.Sniffer().sniff(sample, delimiters=";,\t")
         except csv.Error:
-            dialect = csv.excel
+            try:
+                dialect = csv.Sniffer().sniff(
+                    sample.splitlines()[0] if sample else "",
+                    delimiters=";,\t",
+                )
+            except csv.Error:
+                dialect = csv.excel
 
-        reader = csv.DictReader(file, dialect=dialect)
+        reader = csv.reader(file, dialect=dialect, strict=True)
 
-        if not reader.fieldnames:
-            raise ValueError("CSV file has no header.")
+        try:
+            headers = next(reader, None)
+            if not headers:
+                raise ValueError("CSV file has no header.")
 
-        columns = {
-            normalize_text(name)
-            for name in reader.fieldnames
-            if name
-        }
+            columns = [normalize_text(name) for name in headers]
 
-        agency_column = find_column(
-            columns,
-            ["orgao", "nome_orgao", "orgao_entidade", "nome_do_orgao"],
-        )
-        modality_column = find_column(
-            columns,
-            ["modalidade", "modalidade_licitacao", "tipo_licitacao"],
-        )
-        value_column = find_column(
-            columns,
-            [
-                "valor",
-                "valor_estimado",
-                "valor_total",
-                "valor_contratado",
-                "valor_homologado",
-            ],
-        )
+            if not all(columns):
+                raise ValueError("CSV has an empty column name.")
 
-        if not value_column:
-            raise ValueError(
-                "Required column not found: valor."
+            if len(columns) != len(set(columns)):
+                raise ValueError("CSV has duplicate column names.")
+
+            agency_column = find_column(
+                columns,
+                ["orgao", "nome_orgao", "nome_do_orgao", "orgao_entidade"],
+            )
+            modality_column = find_column(
+                columns,
+                ["modalidade", "modalidade_licitacao", "tipo_licitacao"],
+            )
+            value_column = find_column(
+                columns,
+                [
+                    "valor",
+                    "valor_estimado",
+                    "valor_total",
+                    "valor_contratado",
+                    "valor_homologado",
+                ],
             )
 
-        total = Decimal("0")
-        by_agency = defaultdict(Decimal)
-        by_modality = defaultdict(int)
-        records_analyzed = 0
+            if not value_column:
+                raise ValueError("Required column not found: valor.")
 
-        for line_number, original in enumerate(reader, start=2):
-            row = {
-                normalize_text(key): (value or "").strip()
-                for key, value in original.items()
-                if key is not None
-            }
+            total = Decimal("0")
+            by_agency = defaultdict(Decimal)
+            by_modality = defaultdict(int)
+            records_analyzed = 0
 
-            try:
-                amount = parse_value(row.get(value_column, ""))
-            except ValueError as error:
-                raise ValueError(
-                    f"Line {line_number}: {error}"
-                ) from error
+            for fields in reader:
+                line_number = reader.line_num
 
-            agency = (
-                row.get(agency_column, "Não informado")
-                if agency_column
-                else "Não informado"
-            ) or "Não informado"
+                if not fields:
+                    continue
 
-            modality = (
-                row.get(modality_column, "Não informada")
-                if modality_column
-                else "Não informada"
-            ) or "Não informada"
+                if len(fields) != len(columns):
+                    raise ValueError(
+                        f"Line {line_number}: Expected {len(columns)} "
+                        f"fields, got {len(fields)}."
+                    )
 
-            total += amount
-            by_agency[agency] += amount
-            by_modality[modality] += 1
-            records_analyzed += 1
+                row = dict(zip(columns, (v.strip() for v in fields)))
+
+                try:
+                    amount = parse_value(row[value_column])
+                    finite_float(amount)
+                    agency = row.get(agency_column) or "N\u00e3o informado"
+                    modality = row.get(modality_column) or "N\u00e3o informada"
+
+                    total += amount
+                    by_agency[agency] += amount
+                    by_modality[modality] += 1
+                    records_analyzed += 1
+                except (ValueError, DecimalException) as error:
+                    raise ValueError(
+                        f"Line {line_number}: {error}"
+                    ) from error
+
+        except csv.Error as error:
+            raise ValueError(
+                f"Line {reader.line_num}: Invalid CSV: {error}"
+            ) from error
 
     return {
         "records_analyzed": records_analyzed,
-        "total_value": float(total),
+        "total_value": finite_float(total),
         "by_agency": {
-            key: float(value)
+            key: finite_float(value)
             for key, value in sorted(by_agency.items())
         },
         "by_modality": dict(sorted(by_modality.items())),
@@ -143,6 +168,9 @@ def analyze_csv(file_path):
 
 
 def save_summary(summary, output_path):
-    """Save the analysis as a JSON file."""
+    """Save a strict JSON document after validating its contents."""
+    content = json.dumps(
+        summary, ensure_ascii=False, indent=2, allow_nan=False
+    )
     with open(output_path, "w", encoding="utf-8") as file:
-        json.dump(summary, file, ensure_ascii=False, indent=2)
+        file.write(content)
